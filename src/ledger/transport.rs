@@ -226,13 +226,13 @@ pub fn ledger_end_tx() -> Result<()> {
     Ok(())
 }
 
-/// GET_S_SIGHASH (INS 0x1F). Returns the 32-byte v4/ZIP-243 shielded
+/// GET_S_SIGHASH (INS 0x24). Returns the 32-byte v4/ZIP-243 shielded
 /// sig_hash the device computed during the FEE-stage finalisation. Used
 /// by the host to construct the sapling binding signature outside the
 /// device (the device only signs spend auths via SIGN_SAPLING).
 pub fn ledger_get_s_sighash() -> Result<[u8; 32]> {
     let mut bb: Vec<u8> = vec![];
-    bb.write_all(&hex!("E01F000000"))?;
+    bb.write_all(&hex!("E024000000"))?;
     let v = apdu(&bb)?;
     if v.len() != 32 {
         return Err(anyhow!("GET_S_SIGHASH: expected 32 bytes, got {}", v.len()));
