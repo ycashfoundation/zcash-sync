@@ -1246,7 +1246,8 @@ pub async unsafe extern "C" fn ledger_send(coin: u8, tx_plan: *mut c_char) -> CR
         let c = CoinConfig::get(coin);
         let prover = coinconfig::get_prover();
         let raw_tx = tokio::task::spawn_blocking(move || {
-            let raw_tx = crate::ledger::build_ledger_tx(c.chain.network(), &tx_plan, prover)?;
+            let (pubkey, dfvk) = crate::ledger::ledger_get_fvks()?;
+            let raw_tx = crate::ledger::build_ledger_tx(c.chain.network(), &tx_plan, pubkey, dfvk, prover)?;
             Ok::<_, anyhow::Error>(raw_tx)
         })
         .await??;
