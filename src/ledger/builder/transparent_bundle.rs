@@ -94,53 +94,18 @@ impl TransparentBuilder<Unauth> {
 }
 
 impl TransparentBuilder<Proven> {
+    /// Host-side stub: the v4/ZIP-243 driver moves transparent-input signing
+    /// into a state-machine flow on the device, with the per-input data
+    /// (prevout, value, sequence) supplied to the device at ADD_T_IN time
+    /// and replayed by the device at SIGN_TRANSPARENT time. This method
+    /// is left as a stub so the crate continues to compile; the new flow
+    /// is driven directly from `build_ledger_tx` in the next commit.
     pub fn sign(
         &self,
-        tx_data: &TransactionData<Unauthorized>,
+        _tx_data: &TransactionData<Unauthorized>,
     ) -> Result<Option<Bundle<Authorized>>> {
-        let bundle = match tx_data.transparent_bundle.as_ref() {
-            Some(bundle) => {
-                let mut script_sigs = vec![];
-                for (index, amount) in
-                    bundle.authorization.input_amounts().iter().enumerate()
-                {
-                    let txin = SignableInput::Transparent {
-                        hash_type: SIGHASH_ALL,
-                        index,
-                        script_code: &self.taddr.script(),
-                        script_pubkey: &self.taddr.script(),
-                        value: amount.clone(),
-                    };
-                    let hash = v4_signature_hash(tx_data, &txin);
-                    let signature = ledger_sign_transparent(hash.as_bytes())?;
-                    let signature = secp256k1::ecdsa::Signature::from_compact(&signature)?;
-                    let mut sig_bytes: Vec<u8> = signature.serialize_der()[..].to_vec();
-                    sig_bytes.extend([1]);
-
-                    // P2PKH scriptSig
-                    let script_sig = Script::default() << &sig_bytes[..] << &self.pubkey[..];
-                    script_sigs.push(script_sig);
-                }
-
-                let bundle = Bundle {
-                    vin: bundle
-                        .vin
-                        .iter()
-                        .zip(script_sigs)
-                        .map(|(txin, sig)| TxIn {
-                            prevout: txin.prevout.clone(),
-                            script_sig: sig,
-                            sequence: txin.sequence,
-                        })
-                        .collect(),
-                    vout: bundle.vout.clone(),
-                    authorization: Authorized,
-                };
-                Some(bundle)
-            }
-            None => None,
-        };
-
-        Ok(bundle)
+        anyhow::bail!(
+            "transparent_bundle::sign is retired; the v4 driver lives in build_ledger_tx (pending)"
+        );
     }
 }

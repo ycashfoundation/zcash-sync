@@ -161,50 +161,17 @@ impl<'a> SaplingBuilder<'a, Unauth> {
 }
 
 impl<'a> SaplingBuilder<'a, Proven> {
+    /// Host-side stub: the v4/ZIP-243 driver computes the shielded sig_hash
+    /// on the device from data streamed via ADD_S_OUT / ADD_S_OUT_NC. The
+    /// host no longer calls v4_signature_hash for the Sapling spend path.
+    /// Left as a stub so the crate compiles; the new flow lives in
+    /// `build_ledger_tx` in the next commit.
     pub fn sign(
         &mut self,
-        tx_data: &TransactionData<Unauthorized>,
+        _tx_data: &TransactionData<Unauthorized>,
     ) -> Result<Option<Bundle<Authorized>>> {
-        let bundle = match tx_data.sapling_bundle.as_ref() {
-            Some(bundle) => {
-                let hash = v4_signature_hash(tx_data, &SignableInput::Shielded {});
-                let binding_sig = self
-                    .prover
-                    .binding_sig(
-                        &mut self.auth.ctx,
-                        bundle.value_balance,
-                        &hash.as_bytes().try_into().unwrap(),
-                    )
-                    .unwrap();
-                let mut signatures = vec![];
-                for sp in bundle.shielded_spends.iter() {
-                    let alpha = sp.spend_auth_sig.alpha;
-                    let signature = ledger_sign_sapling(hash.as_bytes(), &alpha.to_bytes())?;
-                    let signature = Signature::read(&*signature)?;
-                    signatures.push(signature);
-                }
-                let bundle = Bundle::<Authorized> {
-                    shielded_spends: bundle
-                        .shielded_spends
-                        .iter()
-                        .zip(signatures)
-                        .map(|(sp, sig)| SpendDescription {
-                            cv: sp.cv.clone(),
-                            anchor: sp.anchor.clone(),
-                            nullifier: sp.nullifier.clone(),
-                            rk: sp.rk.clone(),
-                            zkproof: sp.zkproof.clone(),
-                            spend_auth_sig: sig,
-                        })
-                        .collect(),
-                    shielded_outputs: bundle.shielded_outputs.clone(),
-                    value_balance: bundle.value_balance,
-                    authorization: Authorized { binding_sig },
-                };
-                Some(bundle)
-            }
-            None => None,
-        };
-        Ok(bundle)
+        anyhow::bail!(
+            "sapling_bundle::sign is retired; the v4 driver lives in build_ledger_tx (pending)"
+        );
     }
 }
