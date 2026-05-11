@@ -153,20 +153,28 @@ pub fn ledger_add_t_out(amount: u64, address_hash: &[u8; 20]) -> Result<()> {
 }
 
 /// ADD_S_OUT (INS 0x15). Payload: address(43) || amount(8 LE) || epk(32) ||
-/// enc_ciphertext_prefix(52). The device computes cmu, prompts the user
-/// for confirmation, and caches the cmu for ADD_S_OUT_NC verification.
+/// enc_ciphertext_prefix(52) || rseed(32). The device computes cmu from
+/// (diversifier, pk_d, amount, rseed), prompts the user for confirmation,
+/// and caches the cmu/epk/enc bytes so the matching ADD_S_OUT_NC stream
+/// can cross-check them. Host-chosen rseed is required (the device-side
+/// OVERRIDE_RSEED PRNG was retired — see project notes); the host must
+/// reuse the same rseed when adding the corresponding output to its own
+/// SaplingBuilder, otherwise the cmu bytes inside the streamed
+/// OutputDescription will not match what the device just computed.
 pub fn ledger_add_s_out(
     address: &[u8; 43],
     amount: u64,
     epk: &[u8; 32],
     enc_compact: &[u8; 52],
+    rseed: &[u8; 32],
 ) -> Result<()> {
-    let mut bb: Vec<u8> = Vec::with_capacity(5 + 135);
-    bb.write_all(&hex!("E015010087"))?; // P1=1 confirm; Lc=135
+    let mut bb: Vec<u8> = Vec::with_capacity(5 + 167);
+    bb.write_all(&hex!("E0150100A7"))?; // P1=1 confirm; Lc=0xA7=167
     bb.write_all(address)?;
     bb.write_all(&amount.to_le_bytes())?;
     bb.write_all(epk)?;
     bb.write_all(enc_compact)?;
+    bb.write_all(rseed)?;
     apdu(&bb)?;
     Ok(())
 }
@@ -216,6 +224,22 @@ pub fn ledger_end_tx() -> Result<()> {
     bb.write_all(&hex!("E030000000"))?;
     apdu(&bb)?;
     Ok(())
+}
+
+/// GET_S_SIGHASH (INS 0x1F). Returns the 32-byte v4/ZIP-243 shielded
+/// sig_hash the device computed during the FEE-stage finalisation. Used
+/// by the host to construct the sapling binding signature outside the
+/// device (the device only signs spend auths via SIGN_SAPLING).
+pub fn ledger_get_s_sighash() -> Result<[u8; 32]> {
+    let mut bb: Vec<u8> = vec![];
+    bb.write_all(&hex!("E01F000000"))?;
+    let v = apdu(&bb)?;
+    if v.len() != 32 {
+        return Err(anyhow!("GET_S_SIGHASH: expected 32 bytes, got {}", v.len()));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&v);
+    Ok(out)
 }
 
 /// SIGN_TRANSPARENT (INS 0x21). The device replays the prevout/value/
