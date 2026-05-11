@@ -110,20 +110,31 @@ impl<'a> SaplingBuilder<'a, Unauth> {
         Ok(())
     }
 
-    pub fn add_output<R: RngCore>(
+    /// Add a shielded output to the host-side bundle using a caller-supplied
+    /// rseed (ZIP-212 AfterZip212 style — matches the device's
+    /// `prf_expand(rseed, [4])` rcm derivation in `crypto/sapling.c::get_cmu`).
+    /// The same rseed must be sent to the device in `ledger_add_s_out`, or
+    /// the cmu the device computes will not match what librustzcash embeds
+    /// in the bundle's OutputDescription.
+    pub fn add_output(
         &mut self,
-        _rseed: [u8; 32],
+        rseed: [u8; 32],
         raw_address: [u8; 43],
         memo: &MemoBytes,
         amount: u64,
-        rng: R,
     ) -> Result<()> {
         let ovk = self.esk.expsk.ovk.clone();
         let recipient = PaymentAddress::from_bytes(&raw_address).unwrap();
         let value = NoteValue::from_raw(amount);
         self.auth
             .builder
-            .add_output(rng, Some(ovk), recipient, value, memo.clone())
+            .add_output_with_rseed(
+                Some(ovk),
+                recipient,
+                value,
+                memo.clone(),
+                Rseed::AfterZip212(rseed),
+            )
             .unwrap();
 
         Ok(())
