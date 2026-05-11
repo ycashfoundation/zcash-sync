@@ -2,6 +2,8 @@ use crate::ledger::builder::transparent_bundle::TransparentBuilder;
 use crate::ledger::transport::*;
 use crate::{Destination, Source, TransactionPlan};
 use anyhow::{anyhow, Result};
+use rand::rngs::OsRng;
+use rand::RngCore;
 use ripemd::{Digest, Ripemd160};
 use rust_decimal::Decimal;
 use secp256k1::PublicKey;
@@ -58,21 +60,18 @@ pub fn show_public_keys() -> Result<()> {
     Ok(())
 }
 
-/// Drive the device's v4/ZIP-243 state machine end-to-end for a transparent-
-/// only transaction and return the serialized signed tx. Shielded spends and
-/// outputs are deferred to follow-up commits (shielded outputs need
-/// ADD_S_OUT_NC chunk streaming and a binding signature; shielded spends
-/// additionally need the mseed-derived alpha-sync work documented in the
-/// project memory note).
+/// Drive the device's v4/ZIP-243 state machine end-to-end for a Ycash
+/// transaction with transparent inputs and any mix of transparent/sapling
+/// outputs. Returns the serialized signed v4 transaction.
 ///
-/// `_dfvk` and `_prover` are retained in the signature so the FFI surface
-/// stays stable for when the shielded path comes back.
+/// Sapling spends are still rejected — they need the mseed-derived alpha
+/// PRNG mirror (see project notes).
 pub fn build_ledger_tx(
     network: &Network,
     tx_plan: &TransactionPlan,
     pubkey: PublicKey,
-    _dfvk: DiversifiableFullViewingKey,
-    _prover: &LocalTxProver,
+    dfvk: DiversifiableFullViewingKey,
+    prover: &LocalTxProver,
 ) -> Result<Vec<u8>> {
     let pubkey_ser = pubkey.serialize();
     let mut transparent_builder = TransparentBuilder::new(network, &pubkey_ser);
@@ -85,8 +84,8 @@ pub fn build_ledger_tx(
         );
     }
 
-    // Scope guard: transparent-only path. Reject any shielded or Orchard
-    // entries up front so we don't half-drive the device.
+    // Pre-flight: transparent inputs only; outputs may be transparent or
+    // sapling. Reject Orchard and Sapling spends.
     for sp in tx_plan.spends.iter() {
         match sp.source {
             Source::Transparent { .. } => {}
@@ -96,27 +95,64 @@ pub fn build_ledger_tx(
             Source::Orchard { .. } => anyhow::bail!("Orchard is unsupported"),
         }
     }
+    let has_sapling_outputs = tx_plan
+        .outputs
+        .iter()
+        .any(|o| matches!(o.destination, Destination::Sapling(_)));
     for o in tx_plan.outputs.iter() {
         match o.destination {
-            Destination::Transparent(_) => {}
-            Destination::Sapling(_) => anyhow::bail!(
-                "Sapling outputs are not yet supported by the v4 Ledger driver"
-            ),
+            Destination::Transparent(_) | Destination::Sapling(_) => {}
             Destination::Orchard(_) => anyhow::bail!("Orchard is unsupported"),
         }
     }
 
-    // INIT_TX: device clears per-tx state and seeds its rseed/alpha PRNGs.
-    // The returned mseed is only consumed by the shielded-spend path, which
-    // is out of scope here.
+    let mut rng = OsRng;
+
+    // INIT_TX: device clears per-tx state and seeds its alpha PRNG (rseed
+    // PRNG is unused in prod — host supplies rseed per output).
     let _mseed = ledger_init_tx()?;
+
+    // Build the host-side sapling bundle up front so we can stream its
+    // OutputDescriptions to the device during the S_OUT stage and bind
+    // the binding signature after the device returns its computed sighash.
+    //
+    // Each entry in shielded_records is (orig_pos_in_tx_plan_outputs, rseed,
+    // address, amount) and matches the order we called sapling_builder
+    // .add_output, which is the librustzcash output add order. The bundle's
+    // tx_metadata.output_index(orig_pos) maps that to the (shuffled) index
+    // inside bundle.shielded_outputs.
+    let mut shielded_records: Vec<([u8; 32], [u8; 43], u64)> = Vec::new();
+    let mut sapling_proven: Option<sapling_bundle::SaplingBuilder<sapling_bundle::Proven>> = None;
+    let mut unauth_sapling_bundle = None;
+
+    if has_sapling_outputs {
+        let proofgen_key = ledger_get_proofgen_key()?;
+        let mut sb = sapling_bundle::SaplingBuilder::new(
+            network,
+            prover,
+            dfvk.clone(),
+            proofgen_key,
+            tx_plan.anchor_height,
+        );
+        for o in tx_plan.outputs.iter() {
+            if let Destination::Sapling(address) = o.destination {
+                let mut rseed = [0u8; 32];
+                rng.fill_bytes(&mut rseed);
+                sb.add_output(rseed, address, &o.memo, o.amount)?;
+                shielded_records.push((rseed, address, o.amount));
+            }
+        }
+        let (proven, bundle) = sb.prepare(tx_plan.anchor_height, &mut rng);
+        sapling_proven = Some(proven);
+        unauth_sapling_bundle = bundle;
+    }
 
     const SEQUENCE: u32 = 0xFFFF_FFFFu32;
     let mut fee: i64 = 0;
 
     println!("============================================================================================");
 
-    // Stage T_IN (the default after INIT_TX): stream each transparent input
+    // Stage T_IN (default after INIT_TX): stream each transparent input
     // through ADD_T_IN and mirror into the host-side bundle builder.
     for sp in tx_plan.spends.iter() {
         fee += sp.amount as i64;
@@ -145,55 +181,96 @@ pub fn build_ledger_tx(
             ledger_add_t_out(output.amount, &hash160)?;
             let amount_dec = Decimal::from_i128_with_scale(output.amount as i128, 8);
             let ta = TransparentAddress::PublicKey(hash160);
-            println!("{} : {}", encode_transparent_address(
-                &network.b58_pubkey_address_prefix(),
-                &network.b58_script_address_prefix(),
-                &ta,
-            ), amount_dec);
+            println!(
+                "{} : {}",
+                encode_transparent_address(
+                    &network.b58_pubkey_address_prefix(),
+                    &network.b58_script_address_prefix(),
+                    &ta,
+                ),
+                amount_dec
+            );
             transparent_builder.add_output(raw_address, output.amount)?;
         }
     }
 
-    // T_OUT -> S_IN -> S_OUT -> FEE. The device's change_stage enforces a
-    // strict +1 step, so even with zero shielded ops we still walk through
-    // S_IN and S_OUT to reach FEE. The hash_shielded_spends / hash_shielded
-    // _outputs values produced along the way are the BLAKE2b empty-input
-    // hashes, matching librustzcash's behaviour when those bundles are None.
-    //
-    // NOTE: tx.c::change_stage today has no `case S_IN:` arm, so calling
-    // CHANGE_STAGE(3) returns SW_INVALID_PARAM. A one-line device-side patch
-    // (`case S_IN: break;` before `default`) is required before this path
-    // can be exercised against real hardware.
+    // T_OUT -> S_IN: no shielded spends in scope, S_IN is a pass-through.
     ledger_change_stage(STAGE_S_IN)?;
-    ledger_change_stage(STAGE_S_OUT)?;
-    ledger_change_stage(STAGE_FEE)?;
 
-    // FEE stage: feed the remaining sighash fields and trigger the on-device
-    // fee confirmation prompt. valueBalance is 0 because there are no
-    // shielded value flows.
-    ledger_set_s_net(0)?;
+    // S_IN -> S_OUT: per shielded output, ADD_S_OUT (compact + rseed) then
+    // ADD_S_OUT_NC chunked stream of the 948-byte v4 OutputDescription.
+    ledger_change_stage(STAGE_S_OUT)?;
+    if let Some(ref bundle) = unauth_sapling_bundle {
+        for (orig_pos, (rseed, address, amount)) in shielded_records.iter().enumerate() {
+            let bundle_idx = bundle
+                .authorization
+                .tx_metadata
+                .output_index(orig_pos)
+                .ok_or_else(|| anyhow!("sapling tx_metadata missing output {}", orig_pos))?;
+            let od = &bundle.shielded_outputs[bundle_idx];
+
+            let mut epk = [0u8; 32];
+            epk.copy_from_slice(&od.ephemeral_key.0);
+            let mut enc52 = [0u8; 52];
+            enc52.copy_from_slice(&od.enc_ciphertext[..52]);
+
+            ledger_add_s_out(address, *amount, &epk, &enc52, rseed)?;
+
+            let mut od_bytes: Vec<u8> = Vec::with_capacity(948);
+            od.write_v4(&mut od_bytes)?;
+            if od_bytes.len() != 948 {
+                anyhow::bail!(
+                    "OutputDescription::write_v4 produced {} bytes, expected 948",
+                    od_bytes.len()
+                );
+            }
+
+            let mut offset = 0usize;
+            while offset < od_bytes.len() {
+                let end = std::cmp::min(offset + 250, od_bytes.len());
+                let is_last = end == od_bytes.len();
+                ledger_add_s_out_nc(&od_bytes[offset..end], is_last)?;
+                offset = end;
+            }
+        }
+    }
+
+    // S_OUT -> FEE.
+    ledger_change_stage(STAGE_FEE)?;
+    let value_balance: i64 = unauth_sapling_bundle
+        .as_ref()
+        .map(|b| b.value_balance.into())
+        .unwrap_or(0);
+    // For t→z, value_balance is negative (sapling pool gains value). The
+    // device's signed-i64 sighash field matches what write_v4 emits.
+    fee += value_balance;
+    ledger_set_s_net(value_balance)?;
     ledger_add_header(0, tx_plan.expiry_height)?;
     let fee_dec = Decimal::from_i128_with_scale(fee as i128, 8);
     println!("Fee: {}", fee_dec);
     println!("============================================================================================");
     ledger_confirm_fee()?;
 
-    // Hand the host-side builder the inputs/outputs we mirrored above and
-    // grab the resulting unauthorized bundle (prevout + sequence per input,
-    // populated vout). The build() side of TransparentBuilder uses
-    // sequence = u32::MAX, which matches SEQUENCE above and what we fed the
-    // device, so the sighash the device computed will match.
+    // Bind the sapling binding signature using the device-computed sighash.
+    let authorized_sapling_bundle = if let (Some(unauth), Some(mut proven)) =
+        (unauth_sapling_bundle, sapling_proven)
+    {
+        let sighash = ledger_get_s_sighash()?;
+        let authorized = proven.apply_signatures(unauth, &sighash, &mut rng)?;
+        Some(authorized)
+    } else {
+        None
+    };
+
+    // Transparent bundle build (prevout/vout from mirror) + per-input
+    // SIGN_TRANSPARENT signatures from the device.
     let (_transparent_builder, transparent_bundle) = transparent_builder.prepare();
-    let unauth_bundle = transparent_bundle
+    let unauth_t_bundle = transparent_bundle
         .ok_or_else(|| anyhow!("transparent bundle is empty"))?;
 
-    // SIGN_TRANSPARENT per input: the device assembles its own S.13 addendum
-    // from the prevout/value/sequence captured at ADD_T_IN time and returns
-    // a 64-byte compact ECDSA signature. Convert to DER + SIGHASH_ALL byte
-    // and build the standard P2PKH script_sig.
     let mut authorized_vins: Vec<TxIn<transparent::Authorized>> =
-        Vec::with_capacity(unauth_bundle.vin.len());
-    for (idx, txin) in unauth_bundle.vin.iter().enumerate() {
+        Vec::with_capacity(unauth_t_bundle.vin.len());
+    for (idx, txin) in unauth_t_bundle.vin.iter().enumerate() {
         let sig_compact = ledger_sign_transparent(idx as u8)?;
         let sig = secp256k1::ecdsa::Signature::from_compact(&sig_compact)?;
         let mut sig_der = sig.serialize_der().to_vec();
@@ -208,12 +285,10 @@ pub fn build_ledger_tx(
 
     let authorized_transparent_bundle = transparent::Bundle::<transparent::Authorized> {
         vin: authorized_vins,
-        vout: unauth_bundle.vout,
+        vout: unauth_t_bundle.vout,
         authorization: transparent::Authorized,
     };
 
-    // END_TX: tell the device the signing workflow is complete so it can
-    // reset back to IDLE.
     ledger_end_tx()?;
 
     let tx = TransactionData::<Authorized> {
@@ -223,7 +298,7 @@ pub fn build_ledger_tx(
         expiry_height: BlockHeight::from_u32(tx_plan.expiry_height),
         transparent_bundle: Some(authorized_transparent_bundle),
         sprout_bundle: None,
-        sapling_bundle: None,
+        sapling_bundle: authorized_sapling_bundle,
         orchard_bundle: None,
     };
 

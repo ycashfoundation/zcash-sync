@@ -23,9 +23,6 @@ use zcash_primitives::consensus::{BlockHeight, Network};
 
 use zcash_primitives::transaction::components::sapling::builder::Unauthorized as SaplingUnauthorized;
 use zcash_primitives::transaction::components::sapling::Authorized;
-use zcash_primitives::transaction::sighash::SignableInput;
-use zcash_primitives::transaction::sighash_v4::v4_signature_hash;
-use zcash_primitives::transaction::{TransactionData, Unauthorized};
 use zcash_proofs::{prover::LocalTxProver, sapling::SaplingProvingContext};
 
 struct SpendDescriptionUnAuthorized {
@@ -172,17 +169,20 @@ impl<'a> SaplingBuilder<'a, Unauth> {
 }
 
 impl<'a> SaplingBuilder<'a, Proven> {
-    /// Host-side stub: the v4/ZIP-243 driver computes the shielded sig_hash
-    /// on the device from data streamed via ADD_S_OUT / ADD_S_OUT_NC. The
-    /// host no longer calls v4_signature_hash for the Sapling spend path.
-    /// Left as a stub so the crate compiles; the new flow lives in
-    /// `build_ledger_tx` in the next commit.
-    pub fn sign(
+    /// Bind the v4 sapling binding signature using the device-computed
+    /// ZIP-243 sig_hash. Consumes the unauthorized bundle and returns an
+    /// authorized one; for outputs-only transactions the spend-auth-sig
+    /// loop inside librustzcash's apply_signatures is a no-op because the
+    /// bundle has no spends.
+    pub fn apply_signatures<R: RngCore>(
         &mut self,
-        _tx_data: &TransactionData<Unauthorized>,
-    ) -> Result<Option<Bundle<Authorized>>> {
-        anyhow::bail!(
-            "sapling_bundle::sign is retired; the v4 driver lives in build_ledger_tx (pending)"
-        );
+        bundle: Bundle<SaplingUnauthorized>,
+        sighash: &[u8; 32],
+        rng: &mut R,
+    ) -> Result<Bundle<Authorized>> {
+        let (authorized, _meta) = bundle
+            .apply_signatures(self.prover, &mut self.auth.ctx, rng, sighash)
+            .map_err(|e| anyhow!("sapling apply_signatures: {:?}", e))?;
+        Ok(authorized)
     }
 }
