@@ -169,20 +169,47 @@ impl<'a> SaplingBuilder<'a, Unauth> {
 }
 
 impl<'a> SaplingBuilder<'a, Proven> {
-    /// Bind the v4 sapling binding signature using the device-computed
-    /// ZIP-243 sig_hash. Consumes the unauthorized bundle and returns an
-    /// authorized one; for outputs-only transactions the spend-auth-sig
-    /// loop inside librustzcash's apply_signatures is a no-op because the
-    /// bundle has no spends.
-    pub fn apply_signatures<R: RngCore>(
+    /// Assemble an authorized sapling bundle using:
+    ///   - the device-computed ZIP-243 v4 sighash for the binding signature
+    ///     (computed host-side via the prover so we can use librustzcash's
+    ///     stored rcv values), and
+    ///   - per-spend RedJubjub spend_auth_sig values produced by the Ledger
+    ///     (the host cannot sign these because the ask is on the device).
+    ///
+    /// `spend_sigs` must align with `bundle.shielded_spends` in bundle
+    /// (post-shuffle) order. For outputs-only transactions pass an empty
+    /// slice; the spend-auth loop is a no-op and the binding sig is the
+    /// only thing produced. Replaces the prior `apply_signatures` wrapper
+    /// that delegated to librustzcash (which would have signed
+    /// spend_auth_sigs with the dummy ESK stored in this wrapper).
+    pub fn assemble_authorized(
         &mut self,
         bundle: Bundle<SaplingUnauthorized>,
         sighash: &[u8; 32],
-        rng: &mut R,
+        spend_sigs: &[Signature],
     ) -> Result<Bundle<Authorized>> {
-        let (authorized, _meta) = bundle
-            .apply_signatures(self.prover, &mut self.auth.ctx, rng, sighash)
-            .map_err(|e| anyhow!("sapling apply_signatures: {:?}", e))?;
-        Ok(authorized)
+        if spend_sigs.len() != bundle.shielded_spends.len() {
+            anyhow::bail!(
+                "spend_sigs count {} does not match shielded_spends count {}",
+                spend_sigs.len(),
+                bundle.shielded_spends.len()
+            );
+        }
+        let binding_sig = self
+            .prover
+            .binding_sig(&mut self.auth.ctx, bundle.value_balance, sighash)
+            .map_err(|_| anyhow!("sapling binding_sig failed"))?;
+        let authorized_spends: Vec<SpendDescription<Authorized>> = bundle
+            .shielded_spends
+            .iter()
+            .zip(spend_sigs.iter())
+            .map(|(spend, sig)| spend.apply_signature(*sig))
+            .collect();
+        Ok(Bundle {
+            shielded_spends: authorized_spends,
+            shielded_outputs: bundle.shielded_outputs,
+            value_balance: bundle.value_balance,
+            authorization: Authorized { binding_sig },
+        })
     }
 }

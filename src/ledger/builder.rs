@@ -2,6 +2,7 @@ use crate::ledger::builder::transparent_bundle::TransparentBuilder;
 use crate::ledger::transport::*;
 use crate::{Destination, Source, TransactionPlan};
 use anyhow::{anyhow, Result};
+use ff::PrimeField;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use ripemd::{Digest, Ripemd160};
@@ -60,12 +61,61 @@ pub fn show_public_keys() -> Result<()> {
     Ok(())
 }
 
+/// A single-shot RngCore that returns exactly the 64 bytes it was
+/// constructed with, in order. We use this to drive librustzcash's
+/// `jubjub::Fr::random` inside `SaplingBuilder::add_spend_with_pgk` so
+/// the same 64 bytes that wide-reduce to the bundle's per-spend alpha
+/// can be sent to the device's `SIGN_SAPLING` (which wide-reduces them
+/// to the same Fr). Panics on over-read to surface host/device alpha
+/// drift loudly instead of silently breaking signatures.
+struct OneShotRng {
+    bytes: [u8; 64],
+    pos: usize,
+}
+
+impl OneShotRng {
+    fn new(bytes: [u8; 64]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl RngCore for OneShotRng {
+    fn next_u32(&mut self) -> u32 {
+        let mut buf = [0u8; 4];
+        self.fill_bytes(&mut buf);
+        u32::from_le_bytes(buf)
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut buf = [0u8; 8];
+        self.fill_bytes(&mut buf);
+        u64::from_le_bytes(buf)
+    }
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        let end = self
+            .pos
+            .checked_add(dest.len())
+            .expect("OneShotRng overflow");
+        if end > self.bytes.len() {
+            panic!(
+                "OneShotRng overrun: tried to read {} starting at {}, capacity {}",
+                dest.len(),
+                self.pos,
+                self.bytes.len()
+            );
+        }
+        dest.copy_from_slice(&self.bytes[self.pos..end]);
+        self.pos = end;
+    }
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        self.fill_bytes(dest);
+        Ok(())
+    }
+}
+
 /// Drive the device's v4/ZIP-243 state machine end-to-end for a Ycash
-/// transaction with transparent inputs and any mix of transparent/sapling
-/// outputs. Returns the serialized signed v4 transaction.
-///
-/// Sapling spends are still rejected — they need the mseed-derived alpha
-/// PRNG mirror (see project notes).
+/// transaction with transparent inputs/outputs and/or sapling spends and
+/// outputs. Returns the serialized signed v4 transaction. Orchard remains
+/// unsupported.
 pub fn build_ledger_tx(
     network: &Network,
     tx_plan: &TransactionPlan,
@@ -84,21 +134,25 @@ pub fn build_ledger_tx(
         );
     }
 
-    // Pre-flight: transparent inputs only; outputs may be transparent or
-    // sapling. Reject Orchard and Sapling spends.
+    // Pre-flight: accept transparent or sapling on either side; reject
+    // Orchard. Sapling spend support assumes the Ledger has the spending
+    // key for the notes — i.e. the notes were received to the wallet's
+    // own Sapling fvk, the only Sapling addresses this driver knows about.
     for sp in tx_plan.spends.iter() {
         match sp.source {
-            Source::Transparent { .. } => {}
-            Source::Sapling { .. } => anyhow::bail!(
-                "Sapling spends are not yet supported by the v4 Ledger driver"
-            ),
+            Source::Transparent { .. } | Source::Sapling { .. } => {}
             Source::Orchard { .. } => anyhow::bail!("Orchard is unsupported"),
         }
     }
+    let has_sapling_spends = tx_plan
+        .spends
+        .iter()
+        .any(|s| matches!(s.source, Source::Sapling { .. }));
     let has_sapling_outputs = tx_plan
         .outputs
         .iter()
         .any(|o| matches!(o.destination, Destination::Sapling(_)));
+    let has_sapling = has_sapling_spends || has_sapling_outputs;
     for o in tx_plan.outputs.iter() {
         match o.destination {
             Destination::Transparent(_) | Destination::Sapling(_) => {}
@@ -108,24 +162,29 @@ pub fn build_ledger_tx(
 
     let mut rng = OsRng;
 
-    // INIT_TX: device clears per-tx state and seeds its alpha PRNG (rseed
-    // PRNG is unused in prod — host supplies rseed per output).
+    // INIT_TX: device clears per-tx state.
     let _mseed = ledger_init_tx()?;
 
     // Build the host-side sapling bundle up front so we can stream its
-    // OutputDescriptions to the device during the S_OUT stage and bind
-    // the binding signature after the device returns its computed sighash.
+    // SpendDescriptions / OutputDescriptions to the device during the
+    // S_OUT stage and bind the binding signature + per-spend auth sigs
+    // after the device returns its computed sighash.
     //
-    // Each entry in shielded_records is (orig_pos_in_tx_plan_outputs, rseed,
-    // address, amount) and matches the order we called sapling_builder
-    // .add_output, which is the librustzcash output add order. The bundle's
-    // tx_metadata.output_index(orig_pos) maps that to the (shuffled) index
-    // inside bundle.shielded_outputs.
-    let mut shielded_records: Vec<([u8; 32], [u8; 43], u64)> = Vec::new();
+    // spend_alpha_by_add_order holds the 64-byte alpha entropy we fed to
+    // OneShotRng for each Source::Sapling add. After prepare(), the
+    // bundle's `shielded_spends` is shuffled; tx_metadata.spend_index(n)
+    // maps the n-th add-order spend to its bundle index, so we can fetch
+    // the right alpha for each device-side SIGN_SAPLING call.
+    //
+    // output_records mirrors what H3 already does: for each shielded
+    // output, retain rseed/address/amount in add order; bundle order is
+    // recovered via tx_metadata.output_index.
+    let mut spend_alpha_by_add_order: Vec<[u8; 64]> = Vec::new();
+    let mut output_records: Vec<([u8; 32], [u8; 43], u64)> = Vec::new();
     let mut sapling_proven: Option<sapling_bundle::SaplingBuilder<sapling_bundle::Proven>> = None;
     let mut unauth_sapling_bundle = None;
 
-    if has_sapling_outputs {
+    if has_sapling {
         let proofgen_key = ledger_get_proofgen_key()?;
         let mut sb = sapling_bundle::SaplingBuilder::new(
             network,
@@ -134,14 +193,32 @@ pub fn build_ledger_tx(
             proofgen_key,
             tx_plan.anchor_height,
         );
+
+        // Spends first. Each gets a fresh 64-byte alpha entropy buffer
+        // routed through OneShotRng -> jubjub::Fr::random; the same bytes
+        // go to the device's SIGN_SAPLING so its wide-reduction yields the
+        // same alpha and the spend_auth_sig matches the rk that librustzcash
+        // baked into the bundle.
+        for sp in tx_plan.spends.iter() {
+            if let Source::Sapling { diversifier, rseed, ref witness, .. } = sp.source {
+                let mut alpha = [0u8; 64];
+                rng.fill_bytes(&mut alpha);
+                let mut one_shot = OneShotRng::new(alpha);
+                sb.add_spend(diversifier, rseed, witness, sp.amount, &mut one_shot)?;
+                spend_alpha_by_add_order.push(alpha);
+            }
+        }
+
+        // Outputs next.
         for o in tx_plan.outputs.iter() {
             if let Destination::Sapling(address) = o.destination {
                 let mut rseed = [0u8; 32];
                 rng.fill_bytes(&mut rseed);
                 sb.add_output(rseed, address, &o.memo, o.amount)?;
-                shielded_records.push((rseed, address, o.amount));
+                output_records.push((rseed, address, o.amount));
             }
         }
+
         let (proven, bundle) = sb.prepare(tx_plan.anchor_height, &mut rng);
         sapling_proven = Some(proven);
         unauth_sapling_bundle = bundle;
@@ -194,14 +271,47 @@ pub fn build_ledger_tx(
         }
     }
 
-    // T_OUT -> S_IN: no shielded spends in scope, S_IN is a pass-through.
+    // T_OUT -> S_IN: pass-through; spend bytes are fed during S_OUT.
     ledger_change_stage(STAGE_S_IN)?;
 
-    // S_IN -> S_OUT: per shielded output, ADD_S_OUT (compact + rseed) then
-    // ADD_S_OUT_NC chunked stream of the 948-byte v4 OutputDescription.
+    // S_IN -> S_OUT. The device opens parallel BLAKE2b states for
+    // ZcashSSpendsHash (aux_hasher) and ZcashSOutputHash (main hasher);
+    // ADD_S_IN feeds the former, ADD_S_OUT_NC the latter. Stream spends
+    // first (bundle order — librustzcash hashes shielded_spends in that
+    // order), then outputs (add order; tx_metadata.output_index maps to
+    // the bundle's shielded_outputs slot so the device's cached cmu/epk/
+    // enc bytes from ADD_S_OUT match the cmu/epk/enc bytes we stream
+    // through ADD_S_OUT_NC).
     ledger_change_stage(STAGE_S_OUT)?;
     if let Some(ref bundle) = unauth_sapling_bundle {
-        for (orig_pos, (rseed, address, amount)) in shielded_records.iter().enumerate() {
+        // Spends.
+        for spend in bundle.shielded_spends.iter() {
+            let mut sd_bytes: Vec<u8> = Vec::with_capacity(320);
+            sd_bytes.extend_from_slice(&spend.cv.to_bytes());
+            sd_bytes.extend_from_slice(spend.anchor.to_repr().as_ref());
+            sd_bytes.extend_from_slice(spend.nullifier.as_ref());
+            spend
+                .rk
+                .write(&mut sd_bytes)
+                .map_err(|e| anyhow!("rk.write: {}", e))?;
+            sd_bytes.extend_from_slice(&spend.zkproof);
+            if sd_bytes.len() != 320 {
+                anyhow::bail!(
+                    "SpendDescription body length {} (expected 320)",
+                    sd_bytes.len()
+                );
+            }
+            let mut offset = 0usize;
+            while offset < sd_bytes.len() {
+                let end = std::cmp::min(offset + 250, sd_bytes.len());
+                let is_last = end == sd_bytes.len();
+                ledger_add_s_in(&sd_bytes[offset..end], is_last)?;
+                offset = end;
+            }
+        }
+
+        // Outputs.
+        for (orig_pos, (rseed, address, amount)) in output_records.iter().enumerate() {
             let bundle_idx = bundle
                 .authorization
                 .tx_metadata
@@ -241,52 +351,99 @@ pub fn build_ledger_tx(
         .as_ref()
         .map(|b| b.value_balance.into())
         .unwrap_or(0);
-    // For t→z, value_balance is negative (sapling pool gains value). The
-    // device's signed-i64 sighash field matches what write_v4 emits.
-    fee += value_balance;
     ledger_set_s_net(value_balance)?;
     ledger_add_header(0, tx_plan.expiry_height)?;
     let fee_dec = Decimal::from_i128_with_scale(fee as i128, 8);
-    println!("Fee: {}", fee_dec);
+    println!("Fee (host display): {}", fee_dec);
     println!("============================================================================================");
     ledger_confirm_fee()?;
 
-    // Bind the sapling binding signature using the device-computed sighash.
-    let authorized_sapling_bundle = if let (Some(unauth), Some(mut proven)) =
-        (unauth_sapling_bundle, sapling_proven)
+    // Fetch device-computed v4/ZIP-243 sighash and produce per-spend
+    // RedJubjub signatures via SIGN_SAPLING. Each SIGN_SAPLING call carries
+    // the 64-byte alpha entropy for one spend; the device wide-reduces it
+    // and uses it to re-randomize ask. We iterate in bundle order and use
+    // tx_metadata.spend_index to look up the matching alpha from the
+    // add-order list.
+    let sighash_opt = if has_sapling {
+        Some(ledger_get_s_sighash()?)
+    } else {
+        None
+    };
+
+    let spend_sigs: Vec<zcash_primitives::sapling::redjubjub::Signature> =
+        if let (Some(ref bundle), Some(_)) =
+            (unauth_sapling_bundle.as_ref(), sighash_opt.as_ref())
+        {
+            let n = bundle.shielded_spends.len();
+            let mut alpha_by_bundle_idx: Vec<[u8; 64]> = vec![[0u8; 64]; n];
+            for (add_order, alpha) in spend_alpha_by_add_order.iter().enumerate() {
+                let bundle_idx = bundle
+                    .authorization
+                    .tx_metadata
+                    .spend_index(add_order)
+                    .ok_or_else(|| {
+                        anyhow!("sapling tx_metadata missing spend {}", add_order)
+                    })?;
+                alpha_by_bundle_idx[bundle_idx] = *alpha;
+            }
+            let mut sigs = Vec::with_capacity(n);
+            for alpha in alpha_by_bundle_idx.iter() {
+                let sig_bytes = ledger_sign_sapling(Some(alpha))?;
+                if sig_bytes.len() != 64 {
+                    anyhow::bail!(
+                        "SIGN_SAPLING returned {} bytes, expected 64",
+                        sig_bytes.len()
+                    );
+                }
+                let sig =
+                    zcash_primitives::sapling::redjubjub::Signature::read(&sig_bytes[..])
+                        .map_err(|e| anyhow!("redjubjub::Signature::read: {}", e))?;
+                sigs.push(sig);
+            }
+            sigs
+        } else {
+            Vec::new()
+        };
+
+    // Assemble the authorized sapling bundle with host-computed binding sig
+    // (via librustzcash's bsk over the device-computed sighash) and the
+    // device-signed spend_auth_sigs above.
+    let authorized_sapling_bundle = if let (Some(unauth), Some(mut proven), Some(sighash)) =
+        (unauth_sapling_bundle, sapling_proven, sighash_opt)
     {
-        let sighash = ledger_get_s_sighash()?;
-        let authorized = proven.apply_signatures(unauth, &sighash, &mut rng)?;
+        let authorized = proven.assemble_authorized(unauth, &sighash, &spend_sigs)?;
         Some(authorized)
     } else {
         None
     };
 
-    // Transparent bundle build (prevout/vout from mirror) + per-input
-    // SIGN_TRANSPARENT signatures from the device.
+    // Transparent bundle: build prevout/vout from the host-side mirror,
+    // then per-input SIGN_TRANSPARENT for ECDSA sigs. For pure-shielded
+    // transactions the bundle is None and the loop and final field are
+    // empty/None — the TransactionData accepts that.
     let (_transparent_builder, transparent_bundle) = transparent_builder.prepare();
-    let unauth_t_bundle = transparent_bundle
-        .ok_or_else(|| anyhow!("transparent bundle is empty"))?;
-
-    let mut authorized_vins: Vec<TxIn<transparent::Authorized>> =
-        Vec::with_capacity(unauth_t_bundle.vin.len());
-    for (idx, txin) in unauth_t_bundle.vin.iter().enumerate() {
-        let sig_compact = ledger_sign_transparent(idx as u8)?;
-        let sig = secp256k1::ecdsa::Signature::from_compact(&sig_compact)?;
-        let mut sig_der = sig.serialize_der().to_vec();
-        sig_der.push(SIGHASH_ALL as u8);
-        let script_sig = Script::default() << &*sig_der << &pubkey_ser[..];
-        authorized_vins.push(TxIn::<transparent::Authorized> {
-            prevout: txin.prevout.clone(),
-            script_sig,
-            sequence: SEQUENCE,
-        });
-    }
-
-    let authorized_transparent_bundle = transparent::Bundle::<transparent::Authorized> {
-        vin: authorized_vins,
-        vout: unauth_t_bundle.vout,
-        authorization: transparent::Authorized,
+    let authorized_transparent_bundle = if let Some(unauth_t) = transparent_bundle {
+        let mut authorized_vins: Vec<TxIn<transparent::Authorized>> =
+            Vec::with_capacity(unauth_t.vin.len());
+        for (idx, txin) in unauth_t.vin.iter().enumerate() {
+            let sig_compact = ledger_sign_transparent(idx as u8)?;
+            let sig = secp256k1::ecdsa::Signature::from_compact(&sig_compact)?;
+            let mut sig_der = sig.serialize_der().to_vec();
+            sig_der.push(SIGHASH_ALL as u8);
+            let script_sig = Script::default() << &*sig_der << &pubkey_ser[..];
+            authorized_vins.push(TxIn::<transparent::Authorized> {
+                prevout: txin.prevout.clone(),
+                script_sig,
+                sequence: SEQUENCE,
+            });
+        }
+        Some(transparent::Bundle::<transparent::Authorized> {
+            vin: authorized_vins,
+            vout: unauth_t.vout,
+            authorization: transparent::Authorized,
+        })
+    } else {
+        None
     };
 
     ledger_end_tx()?;
@@ -296,7 +453,7 @@ pub fn build_ledger_tx(
         consensus_branch_id: BranchId::YCanopy,
         lock_time: 0,
         expiry_height: BlockHeight::from_u32(tx_plan.expiry_height),
-        transparent_bundle: Some(authorized_transparent_bundle),
+        transparent_bundle: authorized_transparent_bundle,
         sprout_bundle: None,
         sapling_bundle: authorized_sapling_bundle,
         orchard_bundle: None,

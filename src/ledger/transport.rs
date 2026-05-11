@@ -192,6 +192,22 @@ pub fn ledger_add_s_out_nc(chunk: &[u8], is_last: bool) -> Result<()> {
     Ok(())
 }
 
+/// ADD_S_IN (INS 0x14). Streams the 320-byte ZIP-243 SpendDescription
+/// body (cv || anchor || nullifier || rk || zkproof) into the device's
+/// ZcashSSpendsHash accumulator during the S_OUT stage. spend_auth_sig
+/// is excluded — it lives outside the sighash and is produced by the
+/// device via SIGN_SAPLING after CONFIRM_FEE. Caller invokes once or
+/// more per spend; total bytes per spend must equal 320 with
+/// `is_last=true` on the final chunk.
+pub fn ledger_add_s_in(chunk: &[u8], is_last: bool) -> Result<()> {
+    assert!(chunk.len() <= 250, "ADD_S_IN chunk too large");
+    let mut bb: Vec<u8> = Vec::with_capacity(5 + chunk.len());
+    bb.write_all(&[0xE0, 0x14, if is_last { 1 } else { 0 }, 0x00, chunk.len() as u8])?;
+    bb.write_all(chunk)?;
+    apdu(&bb)?;
+    Ok(())
+}
+
 /// SET_S_NET (INS 0x16). Payload: 8-byte LE i64 sapling valueBalance.
 pub fn ledger_set_s_net(value_balance: i64) -> Result<()> {
     let mut bb: Vec<u8> = vec![];
