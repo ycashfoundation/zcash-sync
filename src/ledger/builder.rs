@@ -165,14 +165,6 @@ pub fn build_ledger_tx(
         orchard_bundle: None,
     };
 
-    println!("Enter OK to continue");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
-    if line.trim() != "OK" {
-        println!("Transaction aborted");
-        std::process::exit(1);
-    }
-
     let transparent_bundle = transparent_builder.sign(&unauth_tx)?;
     let sapling_bundle = sapling_builder.sign(&unauth_tx)?;
 
