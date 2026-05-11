@@ -29,7 +29,7 @@ path = "src/main/ledger.rs"
 
 [lib]
 name = "warp_api_ffi"
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 nonempty = "0.7"
